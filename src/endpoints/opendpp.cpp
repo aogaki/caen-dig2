@@ -35,9 +35,14 @@
 ******************************************************************************/
 
 #include "endpoints/opendpp.hpp"
+#include "endpoints/opendpp_check.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <string_view>
 
 #include <boost/assert.hpp>
@@ -66,6 +71,44 @@ namespace dig2 {
 
 namespace ep {
 
+namespace {
+
+/*
+ * DELILA patch (2026-12-04): an aggregate whose hits do not add up is dropped and counted, instead of
+ * reaching the assertion at the end of opendpp::decode that aborts the whole process.
+ * The message goes to the library log and to stderr (the reader's own log); the first aggregates are also
+ * saved to $HOME/.CAEN for later analysis.
+ */
+constexpr std::size_t max_saved_dropped_aggregates{16};
+
+void report_dropped_aggregate(spdlog::logger& logger, std::size_t n_dropped, std::uint32_t aggregate_counter,
+		const std::byte* data, std::size_t size, const opendpp_check::problem& problem, std::size_t hits_offset) {
+
+	const auto message = fmt::format(
+		"DELILA patch: dropped an inconsistent OpenDPP aggregate (aggregate_counter={}, size={} bytes, "
+		"hit at byte {}: {}); {} dropped since the library was loaded",
+		aggregate_counter, size, hits_offset + problem.offset, problem.reason, n_dropped);
+	logger.error(message);
+	std::fprintf(stderr, "%s\n", message.c_str());
+
+	if (n_dropped > max_saved_dropped_aggregates)
+		return;
+
+	const auto home = std::getenv("HOME");
+	if (home == nullptr)
+		return;
+
+	const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+	const auto path = fmt::format("{}/.CAEN/dropped_aggregate_{}_{}.bin", home, ms, aggregate_counter);
+	std::ofstream f(path, std::ios::binary);
+	f.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
+	const auto saved = fmt::format("DELILA patch: {} {}", f ? "aggregate saved to" : "could not save the aggregate to", path);
+	logger.error(saved);
+	std::fprintf(stderr, "%s\n", saved.c_str());
+}
+
+} // unnamed namespace
+
 struct opendpp::endpoint_impl {
 
 	endpoint_impl()
@@ -83,6 +126,7 @@ struct opendpp::endpoint_impl {
 	std::shared_ptr<spdlog::logger> _logger;
 	caen::circular_buffer<hit_evt, circular_buffer_size> _buffer;
 	args_list_t _args_list;
+	std::size_t _n_dropped_aggregates{}; // DELILA patch (2026-12-04)
 
 };
 
@@ -147,6 +191,33 @@ void opendpp::decode(const std::byte* p, std::size_t size) {
 		return;
 
 	BOOST_ASSERT_MSG(size == last_aggregate_header()._n_words * word_size, "inconsistent size");
+
+	// DELILA patch (2026-12-04): check the hits first; drop the aggregate if they do not add up
+	{
+		using s = hit_evt::s;
+		namespace oc = opendpp_check;
+		static_assert(oc::word_size == word_size);
+		static_assert(oc::last_word_bit == word_bit_size - s::last_word);
+		static_assert(oc::channel_shift == word_bit_size - s::last_word - s::channel);
+		static_assert(oc::channel_mask == (std::uint64_t{1} << s::channel) - 1);
+		static_assert(oc::has_waveform_bit == s::energy + s::fine_timestamp + s::psd + s::flags_a + s::flags_b);
+		static_assert(oc::has_waveform_bit == word_bit_size - s::last_word - s::has_waveform);
+		static_assert(oc::waveform_n_words_mask == (std::uint64_t{1} << s::waveform_n_words) - 1);
+		static_assert(oc::waveform_reserved_shift == s::waveform_n_words);
+		static_assert(oc::waveform_reserved_mask == (std::uint64_t{1} << s::tbd_1) - 1);
+		static_assert(s::waveform_n_words + s::tbd_1 + s::truncated == word_bit_size);
+
+		// 0 = not known yet: skip the channel check rather than drop everything
+		const auto n_channels_known = get_client().get_n_channels();
+		const auto n_channels = n_channels_known != 0 ? static_cast<std::size_t>(n_channels_known) : static_cast<std::size_t>(oc::channel_mask + 1);
+
+		if (const auto problem = oc::find_problem(p, p_end, n_channels); BOOST_UNLIKELY(problem.has_value())) {
+			const auto n_dropped = ++_pimpl->_n_dropped_aggregates;
+			report_dropped_aggregate(*_pimpl->_logger, n_dropped, static_cast<std::uint32_t>(last_aggregate_header()._aggregate_counter),
+				p_begin, size, *problem, static_cast<std::size_t>(p - p_begin));
+			return;
+		}
+	}
 
 	auto& buffer = _pimpl->_buffer;
 

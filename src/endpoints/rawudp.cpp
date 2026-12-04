@@ -37,6 +37,7 @@
 #include "endpoints/rawudp.hpp"
 
 #include <condition_variable>
+#include <cstdio>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -813,10 +814,31 @@ private:
 
 			BOOST_ASSERT_MSG(decoded_size < data.size(), "inconsistent buffer size");
 
+			/*
+			 * DELILA patch (2026-12-04): a buffer whose event headers do not fit is dropped (from the current
+			 * event to its end) and counted, instead of throwing: decoder_main turns any exception into
+			 * std::terminate, which kills the whole process.
+			 */
+			const auto drop_rest_of_buffer = [&](const std::string& reason) {
+				++_n_dropped_buffers;
+				const auto message = fmt::format(
+					"DELILA patch: dropped the rest of a raw UDP buffer (buffer_id={}, size={}, decoded_size={}): {}; "
+					"{} dropped since the library was loaded",
+					br->_buffer_id, data.size(), decoded_size, reason, _n_dropped_buffers);
+				_logger->error(message);
+				std::fprintf(stderr, "%s\n", message.c_str());
+				se.release();
+				_buffer.end_reading();
+				decoded_size = 0;
+				decoded_n_events = 0;
+			};
+
 			const auto size_left = data.size() - decoded_size;
 
-			if (BOOST_UNLIKELY(size_left < sw_endpoint::word_size))
-				throw ex::runtime_error(fmt::format("not enough space for a word (size_left={})", size_left));
+			if (BOOST_UNLIKELY(size_left < sw_endpoint::word_size)) {
+				drop_rest_of_buffer(fmt::format("not enough space for a word (size_left={})", size_left));
+				continue;
+			}
 
 			const auto it = data.cbegin() + decoded_size;
 
@@ -832,14 +854,17 @@ private:
 			caen::bit::mask_and_right_shift<sw_endpoint::evt_header::s::format>(word, evt._format);
 			BOOST_ASSERT_MSG(!word, "inconsistent word decoding");
 
-			if (BOOST_UNLIKELY(evt._n_words == 0))
-				throw ex::runtime_error(fmt::format("unexpected event size (n_words={})", evt._n_words));
+			if (BOOST_UNLIKELY(evt._n_words == 0)) {
+				drop_rest_of_buffer(fmt::format("unexpected event size (n_words={})", evt._n_words));
+				continue;
+			}
 
 			const std::size_t evt_size{evt._n_words * sw_endpoint::word_size};
 
 			if (BOOST_UNLIKELY(evt_size > size_left)) {
 				dump_data(data.data(), data.size());
-				throw ex::runtime_error(fmt::format("inconsistent event size (evt_size={}, size_left={})", evt_size, size_left));
+				drop_rest_of_buffer(fmt::format("inconsistent event size (evt_size={}, size_left={})", evt_size, size_left));
+				continue;
 			}
 
 			SPDLOG_LOGGER_DEBUG(_logger, "decoder: start decoding (type={:#x}, n_words={})", caen::to_underlying(evt._format), evt._n_words);
@@ -919,6 +944,7 @@ private:
 
 	bool _clear_buffer;
 	bool _send_stop;
+	std::size_t _n_dropped_buffers{}; // DELILA patch (2026-12-04), decoder thread only
 
 	std::filebuf _dump_file;
 
